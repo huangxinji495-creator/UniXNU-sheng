@@ -51,7 +51,7 @@ jobs:
 
   images:
     if: ${{ !inputs.export_build_inputs }}
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     env:
       UNIXNU_IPSW_JOBS: 16
@@ -181,6 +181,12 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
+      - name: Check disk space on Intel runner
+        run: |
+          df -h /
+          sudo rm -rf /Applications/Xcode_26.0.1.app /Applications/Xcode_26.1.1.app 2>/dev/null || true
+          df -h /
+
       - name: Restore build inputs
         id: build-cache
         uses: actions/cache/restore@v4
@@ -196,22 +202,69 @@ jobs:
             device/.cache/firmware
 
       - name: Install build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_UPGRADE: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
+          set -euo pipefail
+          # Pour sonoma bottles without upgrading preinstalled cmake/zstd/llvm@20
+          brew install dtc bison unifdef
+          brew install --ignore-dependencies mtools
+
+          # Download prebuilt ipsw (macOS x86_64) and glslang (macOS universal)
+          LOCAL_BIN="$(pwd)/local-tools/bin"
+          mkdir -p "$LOCAL_BIN"
+          curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz" | tar -xz -C "$LOCAL_BIN" ipsw
+          chmod +x "$LOCAL_BIN/ipsw"
+          mkdir -p "$(pwd)/local-tools/glslang"
+          curl -fsSL "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz" | tar -xz -C "$(pwd)/local-tools/glslang"
+          cp -f "$(pwd)/local-tools/glslang"/bin/* "$LOCAL_BIN/"
+          chmod +x "$LOCAL_BIN"/*
+
+          # Use preinstalled Homebrew llvm@20 + poured lld@20 (skip upgrading zstd/cmake)
+          LLVM_PREFIX=$(brew --prefix llvm@20)
+          if [ -x "$LLVM_PREFIX/bin/lld-link" ]; then
+            LLD_PREFIX="$LLVM_PREFIX"
+          else
+            brew install --ignore-dependencies lld@20
+            LLD_PREFIX=$(brew --prefix lld@20)
+          fi
+          LLD_LINK="$LLD_PREFIX/bin/lld-link"
           BISON_PREFIX=$(brew --prefix bison)
-          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+
+          # Provide /usr/local/opt/llvm and /usr/local/opt/lld symlinks so scripts checking
+          # Homebrew's standard llvm/lld prefix find llvm-objcopy, llvm-nm, lld-link, etc.
+          if [ ! -e /usr/local/opt/llvm ]; then
+            ln -s "$LLVM_PREFIX" /usr/local/opt/llvm
+          fi
+          if [ ! -e /usr/local/opt/lld ]; then
+            ln -s "$LLD_PREFIX" /usr/local/opt/lld
+          fi
+
+          # Also expose non-clang LLVM binutils on PATH (keep clang/clang++ off PATH for Xcode!)
+          for name in llvm-objcopy llvm-nm llvm-lib llvm-rc llvm-ar llvm-strip llvm-readobj llvm-objdump; do
+            if [ -x "$LLVM_PREFIX/bin/$name" ]; then
+              ln -sf "$LLVM_PREFIX/bin/$name" "$LOCAL_BIN/$name"
+            fi
+          done
+          ln -sf "$LLD_LINK" "$LOCAL_BIN/lld-link"
+
+          # Keep Homebrew llvm/bin OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           {
+            echo "$LOCAL_BIN"
             echo "$HOME/.cargo/bin"
             echo "$BISON_PREFIX/bin"
           } >> "$GITHUB_PATH"
+          export PATH="$LOCAL_BIN:$HOME/.cargo/bin:$BISON_PREFIX/bin:$PATH"
+
           TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
           mkdir -p "$TOOLCHAIN_DIR"
           for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
             ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
           done
-          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          ln -sf "$LLD_LINK" "$TOOLCHAIN_DIR/lld-link"
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
@@ -229,6 +282,22 @@ jobs:
           fi
           rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
           rustup default "$RUST_CHANNEL"
+          rustup target add aarch64-apple-darwin || true
+
+          # Verify all required tools fast before building
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool                    mformat mcopy ipsw unifdef zstd bison glslangValidator llvm-objcopy llvm-nm lld-link; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in clang lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          [ -x /usr/local/opt/llvm/bin/llvm-objcopy ] || { echo "missing /usr/local/opt/llvm/bin/llvm-objcopy"; ok=0; }
+          which clang
+          "$TOOLCHAIN_DIR/clang" --version | head -n 1
+          "$TOOLCHAIN_DIR/lld-link" --version | head -n 1
+          llvm-objcopy --version | head -n 1
+          [ "$ok" = 1 ]
 
       - name: Identify kernel SDK cache
         id: kernel-sdk
